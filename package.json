@@ -1,0 +1,15 @@
+{
+  "name": "returniq-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "install:all": "npm install && pip install -r apps/ai-service/requirements.txt",
+    "dev:api": "npm run dev --workspace=apps/api",
+    "dev:web": "npm run dev --workspace=apps/web",
+    "start:ai": "python apps/ai-service/app.py",
+    "seed": "npm run seed --workspace=apps/api"
+  }
+}
