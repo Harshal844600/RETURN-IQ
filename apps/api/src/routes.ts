@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { pool } from './db';
-import { addReturnToQueue } from './queue';
+import { addReturnToQueue, addReturnsToQueueBulk } from './queue';
 import { normalizeBulkRows, validateBulkRows } from './bulkImport';
 import pino from 'pino';
 import axios from 'axios';
@@ -173,7 +173,7 @@ router.post('/returns', authenticateToken, async (req: Request, res: Response) =
   }
 });
 
-// POST /returns/bulk - Bulk import
+// POST /returns/bulk - High-Speed Bulk Import
 router.post('/returns/bulk', authenticateToken, async (req: Request, res: Response) => {
   const orgId = req.user!.org_id;
   const { rows } = req.body;
@@ -182,8 +182,8 @@ router.post('/returns/bulk', authenticateToken, async (req: Request, res: Respon
     return res.status(400).json({ error: 'rows must be a non-empty array' });
   }
 
-  if (rows.length > 5000) {
-    return res.status(400).json({ error: 'CSV import cap is 5000 rows per request for production reliability.' });
+  if (rows.length > 10000) {
+    return res.status(400).json({ error: 'CSV import cap is 10000 rows per request for production reliability.' });
   }
 
   try {
@@ -197,59 +197,76 @@ router.post('/returns/bulk', authenticateToken, async (req: Request, res: Respon
       });
     }
 
-    const jobIds: string[] = [];
-    const skuMap = new Map<string, string>();
+    // ⚡ 1. BULK PRODUCT RESOLUTION: Resolve all SKUs in 1-2 batch queries
+    const skusToLookup = Array.from(new Set(
+      validRows.map(r => (r.sku ? String(r.sku).trim() : null)).filter(Boolean)
+    )) as string[];
 
-    await pool.query('BEGIN');
+    const skuToProductIdMap = new Map<string, string>();
 
-    for (const row of validRows) {
-      let productId = row.product_id;
-      const lookupSku = row.sku ? String(row.sku).trim() : null;
+    if (skusToLookup.length > 0) {
+      // Find existing products for this org
+      const existingRes = await pool.query(
+        `SELECT id, sku FROM products WHERE org_id = $1 AND sku = ANY($2)`,
+        [orgId, skusToLookup]
+      );
+      for (const row of existingRes.rows) {
+        skuToProductIdMap.set(row.sku, row.id);
+      }
 
-      if (!productId && lookupSku) {
-        if (skuMap.has(lookupSku)) {
-          productId = skuMap.get(lookupSku)!;
-        } else {
-          const prodRes = await pool.query(
-            'SELECT id FROM products WHERE org_id = $1 AND sku = $2',
-            [orgId, lookupSku]
+      // Auto-insert any missing SKUs in bulk
+      const missingSkus = skusToLookup.filter(sku => !skuToProductIdMap.has(sku));
+      if (missingSkus.length > 0) {
+        for (const missingSku of missingSkus) {
+          const sampleRow = validRows.find(r => r.sku === missingSku);
+          const insertRes = await pool.query(
+            `INSERT INTO products (org_id, sku, title, category, price_cents, supplier)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (org_id, sku) DO UPDATE SET title = EXCLUDED.title
+             RETURNING id, sku`,
+            [
+              orgId,
+              missingSku,
+              sampleRow?.product_title || `SKU-${missingSku}`,
+              sampleRow?.category || 'General',
+              Number(sampleRow?.price_cents ?? 5000) || 5000,
+              sampleRow?.supplier || 'Supplier X'
+            ]
           );
-
-          if (prodRes.rows.length > 0) {
-            productId = prodRes.rows[0].id;
-            skuMap.set(lookupSku, productId);
-          } else {
-            const newProd = await pool.query(
-              `INSERT INTO products (org_id, sku, title, category, price_cents, supplier)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT (org_id, sku) DO UPDATE SET title = EXCLUDED.title
-               RETURNING id`,
-              [
-                orgId,
-                lookupSku,
-                row.product_title || `SKU-${lookupSku}`,
-                row.category || 'General',
-                Number(row.price_cents ?? 5000) || 5000,
-                row.supplier || 'Supplier X'
-              ]
-            );
-
-            productId = newProd.rows[0].id;
-            skuMap.set(lookupSku, productId);
+          if (insertRes.rows[0]) {
+            skuToProductIdMap.set(insertRes.rows[0].sku, insertRes.rows[0].id);
           }
         }
       }
+    }
 
-      if (!productId) continue;
+    // ⚡ 2. BATCH MULTI-ROW INSERT FOR RETURNS (Chunks of 250)
+    const CHUNK_SIZE = 250;
+    const jobIds: string[] = [];
 
-      const insertResult = await pool.query(
-        `INSERT INTO returns (
-          org_id, product_id, order_id, customer_id, customer_stated_reason,
-          customer_comment, refund_amount_cents, return_channel, carrier, return_date, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
-        RETURNING id`,
-        [
-          orgId,
+    await pool.query('BEGIN');
+
+    for (let i = 0; i < validRows.length; i += CHUNK_SIZE) {
+      const chunk = validRows.slice(i, i + CHUNK_SIZE);
+      const valueTuples: string[] = [];
+      const params: any[] = [orgId];
+      let paramIdx = 2;
+
+      for (const row of chunk) {
+        const productId = row.product_id || (row.sku ? skuToProductIdMap.get(String(row.sku).trim()) : null);
+        if (!productId) continue;
+
+        const p1 = paramIdx++;
+        const p2 = paramIdx++;
+        const p3 = paramIdx++;
+        const p4 = paramIdx++;
+        const p5 = paramIdx++;
+        const p6 = paramIdx++;
+        const p7 = paramIdx++;
+        const p8 = paramIdx++;
+        const p9 = paramIdx++;
+
+        params.push(
           productId,
           row.order_id || null,
           row.customer_id || null,
@@ -259,27 +276,40 @@ router.post('/returns/bulk', authenticateToken, async (req: Request, res: Respon
           row.return_channel || 'web',
           row.carrier || null,
           row.return_date || new Date().toISOString()
-        ]
-      );
+        );
 
-      const returnId = insertResult.rows[0].id;
-      jobIds.push(returnId);
+        valueTuples.push(`($1, $${p1}, $${p2}, $${p3}, $${p4}, $${p5}, $${p6}, $${p7}, $${p8}, $${p9}, 'pending')`);
+      }
+
+      if (valueTuples.length > 0) {
+        const insertQuery = `
+          INSERT INTO returns (
+            org_id, product_id, order_id, customer_id, customer_stated_reason,
+            customer_comment, refund_amount_cents, return_channel, carrier, return_date, status
+          ) VALUES ${valueTuples.join(', ')}
+          RETURNING id
+        `;
+        const insertResult = await pool.query(insertQuery, params);
+        for (const r of insertResult.rows) {
+          jobIds.push(r.id);
+        }
+      }
     }
 
     await pool.query('COMMIT');
 
-    for (const returnId of jobIds) {
-      await addReturnToQueue(returnId, orgId);
-    }
+    // ⚡ 3. ASYNC BULK ENQUEUE TO CONCURRENT WORKER POOL
+    const queueItems = jobIds.map(id => ({ returnId: id, orgId }));
+    await addReturnsToQueueBulk(queueItems);
 
     res.status(202).json({
-      message: `Enqueued ${jobIds.length} returns for processing.`,
+      message: `Enqueued ${jobIds.length} returns for high-speed AI processing.`,
       processing_count: jobIds.length,
       skipped_rows: validation.invalidRows.length,
       accepted_rows: validation.validRowCount
     });
   } catch (error: any) {
-    await pool.query('ROLLBACK');
+    await pool.query('ROLLBACK').catch(() => {});
     logger.error('Bulk import failed:', error);
     res.status(500).json({ error: error.message });
   }

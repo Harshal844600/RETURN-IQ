@@ -97,46 +97,55 @@ async function processReturnJob(returnId: string, orgId: string) {
     const nextStatus = confidenceScore < 0.6 ? 'needs_review' : 'processed';
     await pool.query(`UPDATE returns SET status = $1 WHERE id = $2 AND org_id = $3`, [nextStatus, returnId, orgId]);
 
-    // 4. Trigger Webhook or process updates locally
+    // 4. Trigger Webhook for signal updates
     logger.info(`Triggering signals computation for return ${returnId}`);
-    await axios.post(`http://localhost:${process.env.PORT || 3002}/api/v1/webhooks/ai-service`, {
+    axios.post(`http://localhost:${process.env.PORT || 3002}/api/v1/webhooks/ai-service`, {
       return_id: returnId,
       org_id: orgId
     }, {
       headers: {
         'Authorization': `Bearer ${AI_SERVICE_SECRET}`
-      }
+      },
+      timeout: 10000
+    }).catch(err => {
+      logger.warn(`Webhook async notification warning for return ${returnId}: ${err.message}`);
     });
 
     logger.info(`Return analysis completed successfully for ${returnId}`);
   } catch (error: any) {
-    logger.error(`Error processing return analysis for ${returnId}:`, error.message);
+    logger.error(`Error processing return analysis for ${returnId}: ${error.message}`);
     
-    // In case of error, update status to pending/failed or keep pending
+    // In case of error, update status to failed
     await pool.query(
       `UPDATE returns SET status = 'failed' WHERE id = $1`,
       [returnId]
-    );
+    ).catch(() => {});
   }
 }
 
-// In-Memory Queue Processor Loop
-async function processInMemoryQueue() {
-  if (isInMemoryProcessing || inMemoryJobs.length === 0) return;
-  isInMemoryProcessing = true;
+// High-Concurrency In-Memory Worker Pool
+const MAX_CONCURRENCY = 8;
+let activeWorkers = 0;
 
-  while (inMemoryJobs.length > 0) {
+function pumpInMemoryQueue() {
+  while (activeWorkers < MAX_CONCURRENCY && inMemoryJobs.length > 0) {
     const job = inMemoryJobs.shift();
-    if (job) {
+    if (!job) break;
+
+    activeWorkers++;
+    (async () => {
       try {
         await processReturnJob(job.returnId, job.orgId);
-      } catch (err) {
-        logger.error({ err }, 'Error running in-memory queue job');
+      } catch (err: any) {
+        logger.error(`Error in queue worker: ${err.message}`);
+      } finally {
+        activeWorkers--;
+        if (inMemoryJobs.length > 0) {
+          pumpInMemoryQueue();
+        }
       }
-    }
+    })();
   }
-
-  isInMemoryProcessing = false;
 }
 
 export function initQueue() {
@@ -145,10 +154,10 @@ export function initQueue() {
     const redisOptions = {
       connection: {
         url: REDIS_URL,
-        // short connect timeout so we quickly fail back if Redis is not running
         maxRetriesPerRequest: null,
         connectTimeout: 2000
-      }
+      },
+      concurrency: 8
     };
 
     bullQueue = new Queue('return-analysis', redisOptions);
@@ -162,9 +171,9 @@ export function initQueue() {
       logger.error({ err }, `Job ${job?.id} failed`);
     });
 
-    logger.info('BullMQ Queue & Worker initialized.');
+    logger.info('BullMQ Queue & Worker initialized with concurrency 8.');
   } catch (error) {
-    logger.warn('Failed to initialize Redis BullMQ (Redis might be down). Falling back to in-memory processing queue.');
+    logger.warn('Failed to initialize Redis BullMQ (Redis might be down). Using high-speed in-memory concurrent queue.');
     bullQueue = null;
     bullWorker = null;
   }
@@ -174,16 +183,34 @@ export async function addReturnToQueue(returnId: string, orgId: string) {
   if (bullQueue) {
     try {
       await bullQueue.add(`analyze-${returnId}`, { returnId, orgId });
-      logger.info(`Added return ${returnId} to BullMQ`);
       return;
     } catch (err) {
-      logger.warn('Failed to add to BullMQ. Appending to in-memory fallback queue instead.');
+      // Fallback to in-memory
     }
   }
 
-  // Fallback to in-memory processing
   inMemoryJobs.push({ returnId, orgId });
-  logger.info(`Added return ${returnId} to in-memory queue (Size: ${inMemoryJobs.length})`);
-  // Defer execution
-  setTimeout(processInMemoryQueue, 50);
+  pumpInMemoryQueue();
+}
+
+export async function addReturnsToQueueBulk(items: Array<{ returnId: string; orgId: string }>) {
+  if (bullQueue && items.length > 0) {
+    try {
+      const bullJobs = items.map(item => ({
+        name: `analyze-${item.returnId}`,
+        data: item
+      }));
+      await bullQueue.addBulk(bullJobs);
+      logger.info(`Bulk added ${items.length} returns to BullMQ`);
+      return;
+    } catch (err) {
+      logger.warn('Bulk add to BullMQ failed. Falling back to in-memory pool.');
+    }
+  }
+
+  for (const item of items) {
+    inMemoryJobs.push(item);
+  }
+  logger.info(`Added ${items.length} returns to high-speed in-memory queue (Queue Size: ${inMemoryJobs.length})`);
+  pumpInMemoryQueue();
 }

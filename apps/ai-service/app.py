@@ -18,6 +18,28 @@ def check_auth():
     token = auth_header.split(' ')[1]
     return token == SECRET_TOKEN
 
+from concurrent.futures import ThreadPoolExecutor
+
+executor = ThreadPoolExecutor(max_workers=10)
+
+def _process_single_analysis(item):
+    stated_reason = item.get('stated_reason', '')
+    comment = item.get('comment', '')
+    product_title = item.get('product_title', 'Unknown Product')
+    product_category = item.get('product_category', 'General')
+    product_sku = item.get('product_sku', 'SKU')
+    
+    analysis = classify_return(stated_reason, comment, product_title, product_category, product_sku)
+    
+    embedding = None
+    if comment and len(comment.strip()) > 0:
+        embedding = get_embedding(comment)
+        
+    analysis['comment_embedding'] = embedding
+    if 'id' in item:
+        analysis['id'] = item['id']
+    return analysis
+
 @app.route('/health', methods=['GET'])
 def health():
     return jsonify({"status": "ok", "service": "ai-service"}), 200
@@ -28,23 +50,22 @@ def analyze():
         return jsonify({"error": "Unauthorized"}), 401
         
     data = request.get_json() or {}
-    stated_reason = data.get('stated_reason', '')
-    comment = data.get('comment', '')
-    product_title = data.get('product_title', 'Unknown Product')
-    product_category = data.get('product_category', 'General')
-    product_sku = data.get('product_sku', 'SKU')
-    
-    # 1. Stage 1: Classify return
-    analysis = classify_return(stated_reason, comment, product_title, product_category, product_sku)
-    
-    # 2. Stage 2: Embedding generation
-    embedding = None
-    if comment and len(comment.strip()) > 0:
-        embedding = get_embedding(comment)
-        
-    analysis['comment_embedding'] = embedding
-    
+    analysis = _process_single_analysis(data)
     return jsonify(analysis), 200
+
+@app.route('/api/v1/analyze-batch', methods=['POST'])
+def analyze_batch():
+    if not check_auth():
+        return jsonify({"error": "Unauthorized"}), 401
+        
+    data = request.get_json() or {}
+    items = data.get('items', [])
+    if not items:
+        return jsonify({"results": []}), 200
+        
+    # Execute batch in parallel with thread pool
+    results = list(executor.map(_process_single_analysis, items))
+    return jsonify({"results": results}), 200
 
 @app.route('/api/v1/recommendation', methods=['POST'])
 def recommendation():

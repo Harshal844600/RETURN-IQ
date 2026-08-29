@@ -108,9 +108,28 @@ def rule_based_classify(stated_reason, comment, product_title=""):
         "model_used": "regex-fallback"
     }
 
+# Reusable cached Groq client
+_cached_groq_client = None
+
+def get_groq_client():
+    global _cached_groq_client
+    if _cached_groq_client is None:
+        api_key = os.getenv('GROQ_API_KEY')
+        if api_key:
+            _cached_groq_client = Groq(api_key=api_key)
+    return _cached_groq_client
+
 def classify_return(stated_reason, comment, product_title, product_category, product_sku):
-    api_key = os.getenv('GROQ_API_KEY')
+    clean_comment = (comment or '').strip()
     
+    # ⚡ Instant short-circuit: If comment is missing or trivial, skip LLM roundtrip (<0.1ms)
+    if len(clean_comment) < 3:
+        return rule_based_classify(stated_reason, comment, product_title)
+
+    client = get_groq_client()
+    if not client:
+        return rule_based_classify(stated_reason, comment, product_title)
+
     # Prompt Setup
     system_prompt = f"""
 You are a senior analyst for ReturnIQ. Your task is to analyze an e-commerce product return and output structured JSON classification of the true reason for the return.
@@ -140,53 +159,34 @@ Product Title: {product_title}
 Product Category: {product_category}
 Product SKU: {product_sku}
 Customer Stated Reason: {stated_reason}
-Customer Comment: {comment}
+Customer Comment: {clean_comment}
 """
 
-    if not api_key:
-        logger.warning("GROQ_API_KEY is not set. Falling back to rule-based classifier.")
-        return rule_based_classify(stated_reason, comment, product_title)
-
     try:
-        client = Groq(api_key=api_key)
-        
-        # Exponential backoff retries
-        max_retries = 2
-        backoff = 1.0
-        response = None
-        
-        for attempt in range(max_retries):
-            try:
-                response = client.chat.completions.create(
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_content}
-                    ],
-                    model="llama-3.1-8b-instant",
-                    response_format={"type": "json_object"},
-                    temperature=0.1
-                )
-                break
-            except Exception as e:
-                logger.warning(f"Groq API call attempt {attempt+1} failed: {e}")
-                if attempt == max_retries - 1:
-                    raise e
-                time.sleep(backoff)
-                backoff *= 2.0
-                
-        if response:
+        # Fast inference with temperature 0.1
+        response = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content}
+            ],
+            model="llama-3.1-8b-instant",
+            response_format={"type": "json_object"},
+            temperature=0.1
+        )
+
+        if response and response.choices:
             raw_response = response.choices[0].message.content
             parsed = json.loads(raw_response)
             
             # Post-validation to guarantee category fits taxonomy
             if parsed.get('true_reason_category') not in TAXONOMY:
-                parsed['true_reason_category'] = rule_based_classify(stated_reason, comment, product_title)['true_reason_category']
+                parsed['true_reason_category'] = rule_based_classify(stated_reason, clean_comment, product_title)['true_reason_category']
                 
             parsed['model_used'] = 'llama-3.1-8b-instant'
             parsed['raw_llm_response'] = raw_response
             return parsed
             
     except Exception as e:
-        logger.error(f"Failed to classify return using Groq: {e}. Falling back to rule-based engine.")
+        logger.warning(f"Groq classification failed ({e}). Falling back to fast rule engine.")
         
-    return rule_based_classify(stated_reason, comment, product_title)
+    return rule_based_classify(stated_reason, clean_comment, product_title)

@@ -100,36 +100,19 @@ export default function Import() {
 
   const handleImport = async () => {
     setLoading(true);
-    setProgress(10);
+    setProgress(15);
     setResult(null);
 
-    // Parse CSV simple parser
-    const lines = csvText.trim().split('\n');
-    if (lines.length <= 1) {
-      setResult({ success: false, message: 'Please provide header and data lines' });
+    // ⚡ Fast state-machine CSV parsing with multiline quote support
+    const { rows } = parseCsvText(csvText);
+
+    if (rows.length === 0) {
+      setResult({ success: false, message: 'Please provide valid CSV header and data rows' });
       setLoading(false);
       return;
     }
 
-    const headers = lines[0].split(',');
-    const rows = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const currentline = lines[i].split(',');
-      if (currentline.length === headers.length) {
-        const obj: any = {};
-        for (let j = 0; j < headers.length; j++) {
-          let value: any = currentline[j].replace(/^["']|["']$/g, '').trim();
-          if (headers[j] === 'refund_amount_cents') {
-            value = parseInt(value, 10) || 0;
-          }
-          obj[headers[j]] = value;
-        }
-        rows.push(obj);
-      }
-    }
-
-    setProgress(30);
+    setProgress(40);
 
     // Call REST endpoint
     try {
